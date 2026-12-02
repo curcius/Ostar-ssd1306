@@ -25,14 +25,13 @@ jobs:
 
       - name: Baixar OSTAR 19.07
         run: |
-          git clone --depth 1 --branch ostar-19.07 https://github.com/lazywalker/ostar.git openwrt
-
+             git clone --branch ostar-19.07 https://github.com/lazywalker/ostar.git openwrt
       - name: Install Python 2
         run: |
           sudo apt-get update
           sudo apt-get install -y python2.7
           sudo ln -sf /usr/bin/python2.7 /usr/local/bin/python
-          python --version
+         python --version
 
       - name: Configurar feeds
         working-directory: openwrt
@@ -55,6 +54,11 @@ jobs:
           make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
+      - name: Compilar e instalar Toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j2 V=s FORCE=1 
+          
       - name: Configure Python 2
         run: |
           sudo ln -sf "$(which python)" /usr/local/bin/python2
