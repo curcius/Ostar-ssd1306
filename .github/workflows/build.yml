@@ -43,13 +43,13 @@ jobs:
         run: |
           cp config.mt76x8 .config
           make defconfig
-          make prereq FORCE=1 V=s
+          make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
       - name: Compilar MMDVMHost
         working-directory: openwrt
         run: |
-          make package/mmdvm-host/compile -j2 V=s
+          make package/mmdvm-host/compile -j2 FORCE=1
 
       - name: Preparar arquivos
         working-directory: openwrt
