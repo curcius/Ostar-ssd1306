@@ -43,7 +43,7 @@ jobs:
         run: |
           cp config.mt76x8 .config
           make defconfig
-          make prereq V=s
+          make prereq FORCE=1 V=s
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
       - name: Compilar MMDVMHost
@@ -66,14 +66,3 @@ jobs:
           path: output/*.ipk
           if-no-files-found: error
           retention-days: 14
-      
-      - name: Configurar Python 2.7
-        uses: actions/setup-python@v5
-        with:
-          python-version: '2.7'
-
-      - name: Verificar Python
-        run: |
-          python --version
-          python2 --version
-
