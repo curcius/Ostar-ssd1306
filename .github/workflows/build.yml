@@ -1,5 +1,5 @@
 
-name: Build OSTAR OLED - I2C DIRECT 128B
+name: Build OSTAR OLED - I2C 32B FIX
 
 on:
   workflow_dispatch:
@@ -15,31 +15,20 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Instalar dependencias
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential ccache ecj fastjar file \
-            g++ gawk gettext git java-propose-classpath \
-            libelf-dev libncurses5-dev libncursesw5-dev \
-            libssl-dev python3 python3-distutils \
-            python3-setuptools rsync subversion swig \
-            time unzip wget xsltproc zlib1g-dev
+            build-essential ccache clang flex bison g++ gawk \
+            gettext git libelf-dev libncurses5-dev libncursesw5-dev \
+            libssl-dev python3 python3-distutils python3-setuptools \
+            rsync subversion swig time unzip wget xsltproc zlib1g-dev
 
       - name: Baixar OSTAR 19.07
         run: |
           git clone --branch ostar-19.07 \
             https://github.com/lazywalker/ostar.git openwrt
-
-      - name: Instalar Python 2
-        run: |
-          sudo apt-get install -y python2.7
-          sudo ln -sf /usr/bin/python2.7 /usr/local/bin/python
-          sudo ln -sf /usr/bin/python2.7 /usr/local/bin/python2
-          python --version
 
       - name: Configurar feeds
         working-directory: openwrt
@@ -52,8 +41,7 @@ jobs:
           EOF
 
           ./scripts/feeds update -a
-          ./scripts/feeds install -a -pmmdvm
-          ./scripts/feeds install libaruipioled
+          ./scripts/feeds install -a
 
       - name: Configurar MT76x8
         working-directory: openwrt
@@ -63,18 +51,13 @@ jobs:
           make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
-      - name: Compilar Toolchain
-        working-directory: openwrt
-        run: |
-          make toolchain/install -j2 V=s FORCE=1
-
       - name: Preparar biblioteca OLED
         working-directory: openwrt
         run: |
           make package/feeds/devtools/libaruipioled/clean V=s
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Corrigir transmissao I2C e framebuffer
+      - name: Corrigir transmissao I2C
         working-directory: openwrt
         run: |
           python3 <<'PY'
@@ -91,105 +74,65 @@ jobs:
           ))
 
           if not cpp_files or not c_files:
-              raise SystemExit("Fontes da biblioteca OLED nao encontradas")
+              raise SystemExit(
+                  "ERRO: fontes da libaruipioled nao encontradas"
+              )
 
           cpp = cpp_files[0]
           cfile = c_files[0]
 
-          # -------------------------------------------------
-          # 1. Corrigir envio I2C: usar write() direto do Linux
-          #    em vez de SMBus block write.
-          # -------------------------------------------------
+          # -----------------------------------------
+          # 1. Escrita I2C direta pelo Linux
+          # -----------------------------------------
           csrc = cfile.read_text()
 
-          old_call = (
-              "reason = i2c_smbus_write_i2c_block_data"
-              "(i2c_fd, buf[0], len-1, (const __u8 *) &buf[1]);"
+          pattern = re.compile(
+              r'int bcm2835_i2c_write\s*\([^)]*\)\s*\{.*?'
+              r'(?=\n// Read an number of bytes from I2C)',
+              re.S
           )
 
-          if csrc.count(old_call) != 1:
+          new_function = """int bcm2835_i2c_write(const char * buf, uint32_t len)
+          {
+              if (!i2c_fd)
+                  return -1;
+
+              ssize_t written = write(i2c_fd, buf, len);
+
+              if (written == (ssize_t)len)
+                  return 0;
+
+              return -1;
+          }
+
+          """
+
+          csrc, count = pattern.subn(new_function, csrc, count=1)
+
+          if count != 1:
               raise SystemExit(
-                  "Nao foi encontrada a chamada SMBus esperada"
+                  "ERRO: funcao bcm2835_i2c_write nao localizada"
               )
-
-          csrc = csrc.replace(
-              old_call,
-              "reason = (int)write(i2c_fd, buf, len);",
-              1
-          )
-
-          # Remove a pausa artificial de 1 microssegundo
-          start = csrc.index("int bcm2835_i2c_write(")
-          end = csrc.index(
-              "// Read an number of bytes",
-              start
-          )
-
-          function = csrc[start:end]
-
-          if "usleep(1);" in function:
-              function = function.replace("usleep(1);", "", 1)
-
-          csrc = csrc[:start] + function + csrc[end:]
 
           if "#include <unistd.h>" not in csrc:
               csrc = csrc.replace(
-                  "#include",
-                  "#include <unistd.h>\n#include",
+                  "#include <unistd.h>",
+                  "#include <unistd.h>",
                   1
               )
 
-          if "write(i2c_fd, buf, len)" not in csrc:
-              raise SystemExit("Falha ao aplicar escrita I2C direta")
-
           cfile.write_text(csrc)
 
-          # -------------------------------------------------
-          # 2. Transmitir 128 bytes por bloco.
-          #    Um bloco por pagina no SH1106.
-          # -------------------------------------------------
+          # -----------------------------------------
+          # 2. Blocos de 32 bytes no framebuffer
+          #    Funciona com paginas SH1106
+          #    e framebuffer SSD1306.
+          # -----------------------------------------
           source = cpp.read_text()
 
-          old_block = """    char buff[17] ;
-              uint8_t x ;
+          replacement = """    char buff[33];
+              uint8_t x;
 
-              // Setup D/C to switch to data mode
-              buff[0] = SSD_Data_Mode;
-
-              if (oled_type == OLED_SH1106_I2C_128x64)
-              {
-                for (uint8_t k=0; k<8; k++)
-                {
-                  sendCommand(0xB0+k);//set page addressSSD_Data_Mode;
-                  sendCommand(0x02) ;//set lower column address
-                  sendCommand(0x10) ;//set higher column address
-
-                 for( i=0; i<8; i++)
-                 {
-                    for (x=1; x<=16; x++)
-                      buff[x] = *p++;
-
-                    fastI2Cwrite(buff, 17);
-                  }
-                }
-              }
-              else
-              {
-                // loop trough all OLED buffer and
-                // send a bunch of 16 data byte in one xmission
-                for ( i=0; i<oled_buff_size; i+=16 )
-                {
-                  for (x=1; x<=16; x++)
-                    buff[x] = *p++;
-
-                  fastI2Cwrite(buff, 17);
-                }
-              }"""
-
-          new_block = """    char buff[129];
-              uint16_t x;
-
-              // Controle I2C + 128 bytes de imagem
               buff[0] = SSD_Data_Mode;
 
               if (oled_type == OLED_SH1106_I2C_128x64)
@@ -200,44 +143,54 @@ jobs:
                   sendCommand(0x02);
                   sendCommand(0x10);
 
-                  for (x=1; x<=128; x++)
-                    buff[x] = *p++;
+                  for (i=0; i<4; i++)
+                  {
+                    for (x=1; x<=32; x++)
+                      buff[x] = *p++;
 
-                  fastI2Cwrite(buff, 129);
+                    fastI2Cwrite(buff, 33);
+                  }
                 }
               }
               else
               {
-                for (i=0; i<oled_buff_size; i+=128)
+                for (i=0; i<oled_buff_size; i+=32)
                 {
-                  for (x=1; x<=128; x++)
+                  for (x=1; x<=32; x++)
                     buff[x] = *p++;
 
-                  fastI2Cwrite(buff, 129);
+                  fastI2Cwrite(buff, 33);
                 }
-              }"""
+              }
+            """
 
-          if old_block not in source:
+          pattern = re.compile(
+              r'char buff\[17\]\s*;.*?'
+              r'(?=\n\}\n\n// clear everything)',
+              re.S
+          )
+
+          source, count = pattern.subn(replacement, source, count=1)
+
+          if count != 1:
               raise SystemExit(
-                  "Bloco original do framebuffer nao encontrado"
+                  "ERRO: bloco framebuffer nao localizado"
               )
 
-          source = source.replace(old_block, new_block, 1)
+          if "char buff[33]" not in source:
+              raise SystemExit("ERRO: buffer nao foi alterado")
 
-          if "char buff[129]" not in source:
-              raise SystemExit("Buffer de 128 bytes nao aplicado")
-
-          if source.count("fastI2Cwrite(buff, 129)") != 2:
-              raise SystemExit("Validacao dos blocos I2C falhou")
+          if source.count("fastI2Cwrite(buff, 33)") != 2:
+              raise SystemExit("ERRO: validacao dos blocos falhou")
 
           cpp.write_text(source)
 
           print("CORRECOES APLICADAS:")
-          print("- Escrita I2C direta pelo Linux")
-          print("- Removido SMBus block write")
-          print("- Removida pausa artificial")
-          print("- Blocos de 128 bytes")
-          print("- SH1106 e SSD1306 preservados")
+          print("- I2C direto pelo Linux")
+          print("- Sem SMBus block write")
+          print("- Transmissao de 32 bytes")
+          print("- SH1106: 4 blocos por pagina")
+          print("- SSD1306: framebuffer em blocos de 32")
           PY
 
       - name: Compilar biblioteca OLED
@@ -250,25 +203,25 @@ jobs:
         run: |
           make package/feeds/mmdvm/mmdvm-host/compile -j1 V=s FORCE=1
 
-      - name: Preparar IPKs
+      - name: Coletar pacotes IPK
         working-directory: openwrt
         run: |
           mkdir -p ../output
 
           find bin -type f \
-            \( -name 'mmdvm-host*.ipk' \
-            -o -name 'libaruipioled*.ipk' \) \
+            \( -name 'libaruipioled*.ipk' \
+            -o -name 'mmdvm-host*.ipk' \) \
             -exec cp -f {} ../output/ \;
 
-          echo "Pacotes gerados:"
+          echo "Pacotes encontrados:"
           ls -lh ../output
 
           test -n "$(find ../output -name '*.ipk' -print -quit)"
 
-      - name: Disponibilizar downloads
+      - name: Disponibilizar IPKs
         uses: actions/upload-artifact@v4
         with:
-          name: OSTAR-OLED-I2C-DIRECT-128B
+          name: OSTAR-OLED-I2C-32B
           path: output/*.ipk
           if-no-files-found: error
           retention-days: 14
