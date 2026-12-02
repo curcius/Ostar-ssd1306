@@ -124,4 +124,3 @@ jobs:
           name: OSTAR-SSD1306-CLOCK-TEST
           path: resultado/*.ipk
           if-no-files-found: error
-          
