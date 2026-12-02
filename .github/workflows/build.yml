@@ -46,6 +46,17 @@ jobs:
           make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
+      - name: Install Python 2.7
+        uses: actions/setup-python@v5
+        with:
+          python-version: '2.7'
+
+      - name: Configure Python 2
+        run: |
+          sudo ln -sf "$(which python)" /usr/local/bin/python2
+          python --version
+          python2 --version
+
       - name: Compilar MMDVMHost
         working-directory: openwrt
         run: |
