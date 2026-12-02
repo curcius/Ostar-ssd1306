@@ -73,12 +73,11 @@ jobs:
         run: |
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Aplicar correcao de desempenho I2C
+      - name: Ajustar framerate OLED
         working-directory: openwrt
         run: |
           python3 <<'PY'
           from pathlib import Path
-          import re
 
           matches = list(Path("build_dir").glob(
               "**/libaruipioled-0.1.3/ArduiPi_OLED.cpp"
@@ -88,72 +87,48 @@ jobs:
               raise SystemExit("ArduiPi_OLED.cpp nao encontrado")
 
           cpp = matches[0]
-          cfile = cpp.parent / "bcm2835.c"
-
-          # I2C direto: remove SMBus e espera artificial
-          source = cfile.read_text()
-
-          pattern = (
-              r'int bcm2835_i2c_write\(const char \* buf, uint32_t len\)'
-              r'.*?'
-              r'(?=// Read an number of bytes to I2C)'
-          )
-
-          replacement = '''int bcm2835_i2c_write(const char * buf, uint32_t len)
-          {
-              if (!i2c_fd || !buf || len == 0)
-                  return -1;
-
-              ssize_t written = write(i2c_fd, buf, len);
-
-              if (written != (ssize_t)len)
-                  return -1;
-
-              return 0;
-          }
-
-          '''
-
-          source, count = re.subn(
-              pattern, replacement, source, count=1, flags=re.S
-          )
-
-          if count != 1:
-              raise SystemExit("Erro ao corrigir transmissao I2C")
-
-          cfile.write_text(source)
-
-          # Otimizar blocos de transmissao OLED
           source = cpp.read_text()
 
+          # Conferir estrutura original
+          required = [
+              "char buff[17] ;",
+              "for( i=0; i<8; i++)",
+              "x<=16",
+              "fastI2Cwrite(buff, 17)",
+              "i+=16"
+          ]
+
+          for item in required:
+              if item not in source:
+                  raise SystemExit(
+                      "Estrutura original nao encontrada: " + item
+                  )
+
+          # Buffer de 32 bytes + comando
           source = source.replace(
               "char buff[17] ;",
               "char buff[33] ;",
               1
           )
 
-          start = source.index(
-              "if (oled_type == OLED_SH1106_I2C_128x64)"
-          )
-
-          middle = source.index(
-              "    else",
-              start
-          )
-
-          sh1106 = source[start:middle]
-
-          sh1106 = sh1106.replace(
+          # SH1106: blocos de 32 bytes
+          source = source.replace(
               "for( i=0; i<8; i++)",
-              "for( i=0; i<4; i++)"
-          )
-          sh1106 = sh1106.replace("x<=16", "x<=32")
-          sh1106 = sh1106.replace(
-              "fastI2Cwrite(buff, 17)",
-              "fastI2Cwrite(buff, 33)"
+              "for( i=0; i<4; i++)",
+              1
           )
 
-          source = source[:start] + sh1106 + source[middle:]
+          source = source.replace(
+              "x<=16",
+              "x<=32",
+              1
+          )
+
+          source = source.replace(
+              "fastI2Cwrite(buff, 17)",
+              "fastI2Cwrite(buff, 33)",
+              1
+          )
 
           # SSD1306: blocos de 32 bytes
           source = source.replace(
@@ -161,19 +136,32 @@ jobs:
               "i+=32",
               1
           )
-          source = source.replace("x<=16", "x<=32", 1)
+
+          source = source.replace(
+              "x<=16",
+              "x<=32",
+              1
+          )
+
           source = source.replace(
               "fastI2Cwrite(buff, 17)",
               "fastI2Cwrite(buff, 33)",
               1
           )
 
+          # Validar alteracoes
+          if "char buff[33] ;" not in source:
+              raise SystemExit("Erro no buffer OLED")
+
+          if source.count("fastI2Cwrite(buff, 33)") != 2:
+              raise SystemExit("Erro nos blocos I2C")
+
           cpp.write_text(source)
 
-          print("Correcao I2C aplicada")
-          print("Transmissao otimizada: 32 bytes")
-          print("SH1106 preservado")
-          print("SSD1306 otimizado")
+          print("FRAMERATE OLED AJUSTADO")
+          print("SH1106: 32 bytes")
+          print("SSD1306: 32 bytes")
+          print("Biblioteca I2C original preservada")
           PY
 
       - name: Compilar biblioteca OLED
