@@ -1,5 +1,5 @@
 
-name: Build OSTAR 19.07 - SSD1306 FRAMERATE FIX
+name: Build OSTAR 19.07 - SSD1306 DISPLAY FIX
 
 on:
   workflow_dispatch:
@@ -79,62 +79,140 @@ jobs:
         run: |
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Optimize SSD1306 I2C transfer
+      - name: Apply SSD1306 I2C fixes
         working-directory: openwrt
         run: |
           python3 << 'PY'
           from pathlib import Path
+          import re
 
           files = list(Path("build_dir").glob(
-              "**/libaruipioled-0.1.3/ArduiPi_OLED.cpp"
+              "**/ArduiPi_OLED.cpp"
           ))
 
+          files = [
+              f for f in files
+              if "libaruipioled" in str(f)
+          ]
+
           if not files:
-              raise SystemExit("ERRO: ArduiPi_OLED.cpp não encontrado")
+              raise SystemExit(
+                  "ERRO: ArduiPi_OLED.cpp não encontrado"
+              )
 
           cpp = files[0]
           source = cpp.read_text()
 
-          old = """    char buff[17] ;
-            uint8_t x ;"""
+          print("Arquivo encontrado:", cpp)
 
-          new = """    char buff[33] ;
-            uint8_t x ;"""
+          # -----------------------------------------
+          # 1. Ajustar buffer I2C
+          # -----------------------------------------
 
-          if source.count(old) != 1:
-              raise SystemExit("ERRO: buffer I2C original não encontrado")
+          if re.search(r'\bbuff\s*\[\s*33\s*\]', source):
+              print("Buffer de 33 bytes já existe")
 
-          source = source.replace(old, new, 1)
+          else:
+              pattern = re.compile(
+                  r'\bchar\s+buff\s*\[\s*17\s*\]\s*;'
+              )
 
-          old = """      for ( i=0; i<oled_buff_size; i+=16 )
-            {
-              for (x=1; x<=16; x++)
-                buff[x] = *p++;
+              source, count = pattern.subn(
+                  'char buff[33];',
+                  source,
+                  count=1
+              )
 
-              fastI2Cwrite(buff, 17);
-            }"""
+              if count != 1:
+                  raise SystemExit(
+                      "ERRO: declaração do buffer não localizada. "
+                      "Verifique a versão do código-fonte."
+                  )
 
-          new = """      for ( i=0; i<oled_buff_size; i+=32 )
-            {
-              for (x=1; x<=32; x++)
-                buff[x] = *p++;
+              print("Buffer alterado para 33 bytes")
 
-              fastI2Cwrite(buff, 33);
-            }"""
+          # -----------------------------------------
+          # 2. Otimizar transmissão I2C
+          # -----------------------------------------
 
-          if old not in source:
-              raise SystemExit("ERRO: bloco de transmissão I2C não encontrado")
+          block32 = re.compile(
+              r'for\s*\(\s*i\s*=\s*0\s*;'
+              r'\s*i\s*<\s*oled_buff_size\s*;'
+              r'\s*i\s*\+=\s*32\s*\)'
+              r'\s*\{\s*'
+              r'for\s*\(\s*x\s*=\s*1\s*;'
+              r'\s*x\s*<=\s*32\s*;'
+              r'\s*x\+\+\s*\)'
+              r'\s*buff\s*\[\s*x\s*\]\s*=\s*\*p\+\+\s*;'
+              r'\s*fastI2Cwrite\s*\(\s*buff\s*,\s*33\s*\)\s*;'
+              r'\s*\}',
+              re.S
+          )
 
-          source = source.replace(old, new, 1)
+          if block32.search(source):
+              print("Transmissão de 32 bytes já aplicada")
+
+          else:
+              block16 = re.compile(
+                  r'for\s*\(\s*i\s*=\s*0\s*;'
+                  r'\s*i\s*<\s*oled_buff_size\s*;'
+                  r'\s*i\s*\+=\s*16\s*\)'
+                  r'\s*\{\s*'
+                  r'for\s*\(\s*x\s*=\s*1\s*;'
+                  r'\s*x\s*<=\s*16\s*;'
+                  r'\s*x\+\+\s*\)'
+                  r'\s*buff\s*\[\s*x\s*\]\s*=\s*\*p\+\+\s*;'
+                  r'\s*fastI2Cwrite\s*\(\s*buff\s*,\s*17\s*\)\s*;'
+                  r'\s*\}',
+                  re.S
+              )
+
+              source, count = block16.subn(
+                  """for ( i=0; i<oled_buff_size; i+=32 )
+                  {
+                    for (x=1; x<=32; x++)
+                      buff[x] = *p++;
+
+                    fastI2Cwrite(buff, 33);
+                  }""",
+                  source,
+                  count=1
+              )
+
+              if count != 1:
+                  print("Trechos encontrados com fastI2Cwrite:")
+                  for line in source.splitlines():
+                      if "fastI2Cwrite" in line or "buff[" in line:
+                          print(line)
+
+                  raise SystemExit(
+                      "ERRO: rotina I2C original não localizada"
+                  )
+
+              print("Transmissão I2C alterada para 32 bytes")
+
+          # -----------------------------------------
+          # 3. Salvar e validar
+          # -----------------------------------------
 
           cpp.write_text(source)
 
           check = cpp.read_text()
-          if "char buff[33]" not in check or "fastI2Cwrite(buff, 33)" not in check:
-              raise SystemExit("ERRO: validação da alteração falhou")
 
-          print("SSD1306: transmissão I2C otimizada para blocos de 32 bytes")
+          if not re.search(r'\bbuff\s*\[\s*33\s*\]', check):
+              raise SystemExit("ERRO: buffer não validado")
+
+          if not block32.search(check):
+              raise SystemExit("ERRO: transmissão não validada")
+
+          print("--------------------------------")
+          print("SSD1306 I2C FIX APLICADO")
+          print("Buffer: 33 bytes")
+          print("Dados por transmissão: 32 bytes")
+          print("DISPLAY: sem comandos extras por frame")
           print("Arquivo:", cpp)
+          print("--------------------------------")
+
           PY
 
       - name: Compile OLED library
@@ -165,6 +243,6 @@ jobs:
       - name: Upload IPK packages
         uses: actions/upload-artifact@v4
         with:
-          name: OSTAR-SSD1306-FRAMERATE-FIX
+          name: OSTAR-SSD1306-DISPLAY-FIX
           path: output/*.ipk
           if-no-files-found: error
