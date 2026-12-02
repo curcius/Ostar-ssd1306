@@ -64,7 +64,7 @@ jobs:
       - name: Compilar MMDVMHost
         working-directory: openwrt
         run: |
-          make package/mmdvm-host/compile -j1 FORCE=1
+          make package/mmdvm-host/compile -j1 V=s FORCE=1
 
       - name: Preparar arquivos
         working-directory: openwrt
