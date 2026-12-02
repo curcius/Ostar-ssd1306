@@ -1,5 +1,5 @@
 
-name: Build OSTAR OLED - FRAMERATE FIX
+name: Build OSTAR OLED - I2C DIRECT 128B
 
 on:
   workflow_dispatch:
@@ -71,97 +71,173 @@ jobs:
       - name: Preparar biblioteca OLED
         working-directory: openwrt
         run: |
+          make package/feeds/devtools/libaruipioled/clean V=s
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Ajustar framerate OLED
+      - name: Corrigir transmissao I2C e framebuffer
         working-directory: openwrt
         run: |
           python3 <<'PY'
           from pathlib import Path
+          import re
 
-          matches = list(Path("build_dir").glob(
+          base = Path("build_dir")
+
+          cpp_files = list(base.glob(
               "**/libaruipioled-0.1.3/ArduiPi_OLED.cpp"
           ))
+          c_files = list(base.glob(
+              "**/libaruipioled-0.1.3/bcm2835.c"
+          ))
 
-          if not matches:
-              raise SystemExit("ArduiPi_OLED.cpp nao encontrado")
+          if not cpp_files or not c_files:
+              raise SystemExit("Fontes da biblioteca OLED nao encontradas")
 
-          cpp = matches[0]
+          cpp = cpp_files[0]
+          cfile = c_files[0]
+
+          # -------------------------------------------------
+          # 1. Corrigir envio I2C: usar write() direto do Linux
+          #    em vez de SMBus block write.
+          # -------------------------------------------------
+          csrc = cfile.read_text()
+
+          old_call = (
+              "reason = i2c_smbus_write_i2c_block_data"
+              "(i2c_fd, buf[0], len-1, (const __u8 *) &buf[1]);"
+          )
+
+          if csrc.count(old_call) != 1:
+              raise SystemExit(
+                  "Nao foi encontrada a chamada SMBus esperada"
+              )
+
+          csrc = csrc.replace(
+              old_call,
+              "reason = (int)write(i2c_fd, buf, len);",
+              1
+          )
+
+          # Remove a pausa artificial de 1 microssegundo
+          start = csrc.index("int bcm2835_i2c_write(")
+          end = csrc.index(
+              "// Read an number of bytes",
+              start
+          )
+
+          function = csrc[start:end]
+
+          if "usleep(1);" in function:
+              function = function.replace("usleep(1);", "", 1)
+
+          csrc = csrc[:start] + function + csrc[end:]
+
+          if "#include <unistd.h>" not in csrc:
+              csrc = csrc.replace(
+                  "#include",
+                  "#include <unistd.h>\n#include",
+                  1
+              )
+
+          if "write(i2c_fd, buf, len)" not in csrc:
+              raise SystemExit("Falha ao aplicar escrita I2C direta")
+
+          cfile.write_text(csrc)
+
+          # -------------------------------------------------
+          # 2. Transmitir 128 bytes por bloco.
+          #    Um bloco por pagina no SH1106.
+          # -------------------------------------------------
           source = cpp.read_text()
 
-          # Conferir estrutura original
-          required = [
-              "char buff[17] ;",
-              "for( i=0; i<8; i++)",
-              "x<=16",
-              "fastI2Cwrite(buff, 17)",
-              "i+=16"
-          ]
+          old_block = """    char buff[17] ;
+              uint8_t x ;
 
-          for item in required:
-              if item not in source:
-                  raise SystemExit(
-                      "Estrutura original nao encontrada: " + item
-                  )
+              // Setup D/C to switch to data mode
+              buff[0] = SSD_Data_Mode;
 
-          # Buffer de 32 bytes + comando
-          source = source.replace(
-              "char buff[17] ;",
-              "char buff[33] ;",
-              1
-          )
+              if (oled_type == OLED_SH1106_I2C_128x64)
+              {
+                for (uint8_t k=0; k<8; k++)
+                {
+                  sendCommand(0xB0+k);//set page addressSSD_Data_Mode;
+                  sendCommand(0x02) ;//set lower column address
+                  sendCommand(0x10) ;//set higher column address
 
-          # SH1106: blocos de 32 bytes
-          source = source.replace(
-              "for( i=0; i<8; i++)",
-              "for( i=0; i<4; i++)",
-              1
-          )
+                 for( i=0; i<8; i++)
+                 {
+                    for (x=1; x<=16; x++)
+                      buff[x] = *p++;
 
-          source = source.replace(
-              "x<=16",
-              "x<=32",
-              1
-          )
+                    fastI2Cwrite(buff, 17);
+                  }
+                }
+              }
+              else
+              {
+                // loop trough all OLED buffer and
+                // send a bunch of 16 data byte in one xmission
+                for ( i=0; i<oled_buff_size; i+=16 )
+                {
+                  for (x=1; x<=16; x++)
+                    buff[x] = *p++;
 
-          source = source.replace(
-              "fastI2Cwrite(buff, 17)",
-              "fastI2Cwrite(buff, 33)",
-              1
-          )
+                  fastI2Cwrite(buff, 17);
+                }
+              }"""
 
-          # SSD1306: blocos de 32 bytes
-          source = source.replace(
-              "i+=16",
-              "i+=32",
-              1
-          )
+          new_block = """    char buff[129];
+              uint16_t x;
 
-          source = source.replace(
-              "x<=16",
-              "x<=32",
-              1
-          )
+              // Controle I2C + 128 bytes de imagem
+              buff[0] = SSD_Data_Mode;
 
-          source = source.replace(
-              "fastI2Cwrite(buff, 17)",
-              "fastI2Cwrite(buff, 33)",
-              1
-          )
+              if (oled_type == OLED_SH1106_I2C_128x64)
+              {
+                for (uint8_t k=0; k<8; k++)
+                {
+                  sendCommand(0xB0+k);
+                  sendCommand(0x02);
+                  sendCommand(0x10);
 
-          # Validar alteracoes
-          if "char buff[33] ;" not in source:
-              raise SystemExit("Erro no buffer OLED")
+                  for (x=1; x<=128; x++)
+                    buff[x] = *p++;
 
-          if source.count("fastI2Cwrite(buff, 33)") != 2:
-              raise SystemExit("Erro nos blocos I2C")
+                  fastI2Cwrite(buff, 129);
+                }
+              }
+              else
+              {
+                for (i=0; i<oled_buff_size; i+=128)
+                {
+                  for (x=1; x<=128; x++)
+                    buff[x] = *p++;
+
+                  fastI2Cwrite(buff, 129);
+                }
+              }"""
+
+          if old_block not in source:
+              raise SystemExit(
+                  "Bloco original do framebuffer nao encontrado"
+              )
+
+          source = source.replace(old_block, new_block, 1)
+
+          if "char buff[129]" not in source:
+              raise SystemExit("Buffer de 128 bytes nao aplicado")
+
+          if source.count("fastI2Cwrite(buff, 129)") != 2:
+              raise SystemExit("Validacao dos blocos I2C falhou")
 
           cpp.write_text(source)
 
-          print("FRAMERATE OLED AJUSTADO")
-          print("SH1106: 32 bytes")
-          print("SSD1306: 32 bytes")
-          print("Biblioteca I2C original preservada")
+          print("CORRECOES APLICADAS:")
+          print("- Escrita I2C direta pelo Linux")
+          print("- Removido SMBus block write")
+          print("- Removida pausa artificial")
+          print("- Blocos de 128 bytes")
+          print("- SH1106 e SSD1306 preservados")
           PY
 
       - name: Compilar biblioteca OLED
@@ -192,7 +268,7 @@ jobs:
       - name: Disponibilizar downloads
         uses: actions/upload-artifact@v4
         with:
-          name: OSTAR-OLED-FRAMERATE-FIX
+          name: OSTAR-OLED-I2C-DIRECT-128B
           path: output/*.ipk
           if-no-files-found: error
           retention-days: 14
