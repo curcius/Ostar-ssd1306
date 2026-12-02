@@ -1,5 +1,5 @@
 
-name: Build OSTAR OLED - SSD1306 FRAMERATE TEST
+name: Build OSTAR OLED - SSD1306 FRAMERATE FIX
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -25,29 +25,28 @@ jobs:
             libncurses5-dev libncursesw5-dev libssl-dev \
             zlib1g-dev file wget curl rsync unzip \
             python3 python3-distutils python3-setuptools \
-            subversion swig time xsltproc \
-            libelf-dev ecj fastjar java-propose-classpath \
+            subversion swig time xsltproc libelf-dev \
+            ecj fastjar java-propose-classpath \
             libxml-parser-perl libusb-1.0-0-dev \
             libtool autopoint
 
-      - name: Install Python 2.7.18 from source
+      - name: Install Python 2.7.18
         run: |
           cd /tmp
           wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
           tar xzf Python-2.7.18.tgz
           cd Python-2.7.18
-          ./configure --prefix=/opt/python2.7 --enable-unicode=ucs4
+          ./configure --prefix=/opt/python2.7
           make -j2
           sudo make install
           sudo ln -sf /opt/python2.7/bin/python2.7 /usr/local/bin/python
           python --version
           python3 --version
 
-      - name: Clone OSTAR 19.07
+      - name: Clone OSTAR
         run: |
           git clone https://github.com/lazywalker/ostar.git \
             --branch ostar-19.07 --depth 1 openwrt
-          cd openwrt
 
       - name: Configure feeds
         working-directory: openwrt
@@ -81,7 +80,7 @@ jobs:
         run: |
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Patch SSD1306 display clock
+      - name: Patch SSD1306 clock
         working-directory: openwrt
         run: |
           python3 << 'PY'
@@ -94,28 +93,25 @@ jobs:
           if not files:
               raise SystemExit("ERRO: ArduiPi_OLED.cpp não encontrado")
 
-          source_file = files[0]
-          source = source_file.read_text()
+          cpp = files[0]
+          source = cpp.read_text()
 
           old = "sendCommand(SSD1306_Set_Display_Clock_Div, 0x80);"
           new = "sendCommand(SSD1306_Set_Display_Clock_Div, 0xF0);"
 
           if source.count(old) != 1:
               raise SystemExit(
-                  "ERRO: não foi encontrada exatamente uma linha SSD1306. "
-                  "Arquivo não alterado."
+                  "ERRO: linha SSD1306 não encontrada exatamente uma vez"
               )
 
           source = source.replace(old, new, 1)
+          cpp.write_text(source)
 
-          if source.count(new) != 1:
+          if cpp.read_text().count(new) != 1:
               raise SystemExit("ERRO: validação do patch falhou")
 
-          source_file.write_text(source)
-
-          print("Patch SSD1306 aplicado:")
-          print(source_file)
-          print(new)
+          print("SSD1306: clock alterado de 0x80 para 0xF0")
+          print("Arquivo:", cpp)
           PY
 
       - name: Compile OLED library
@@ -130,16 +126,15 @@ jobs:
           make package/feeds/mmdvm/mmdvm-host/compile \
             -j$(nproc) V=s
 
-      - name: Collect IPK packages
+      - name: Collect packages
         run: |
           mkdir -p output
+
           find openwrt/bin -type f -name "*.ipk" \
             \( -name "*libaruipioled*" -o -name "*mmdvm-host*" \) \
             -exec cp -v {} output/ \;
 
-          echo "Pacotes encontrados:"
           ls -lh output/
-
           test -n "$(find output -name '*.ipk' -print -quit)"
 
       - name: Upload IPK packages
