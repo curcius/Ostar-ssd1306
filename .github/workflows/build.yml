@@ -66,3 +66,13 @@ jobs:
           path: output/*.ipk
           if-no-files-found: error
           retention-days: 14
+      
+      - name: Configurar Python 2.7
+        uses: actions/setup-python@v5
+        with:
+          python-version: '2.7'
+    
+      - name: Verificar Python
+         run: |
+          python --version
+          python2 --version
