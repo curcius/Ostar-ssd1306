@@ -25,6 +25,13 @@ jobs:
         run: |
           git clone --depth 1 --branch ostar-19.07 https://github.com/lazywalker/ostar.git openwrt
 
+      - name: Install Python 2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python2.7
+          sudo ln -sf /usr/bin/python2.7 /usr/local/bin/python
+          python --version
+
       - name: Configurar feeds
         working-directory: openwrt
         run: |
@@ -45,11 +52,6 @@ jobs:
           make defconfig
           make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
-
-      - name: Install Python 2.7
-        uses: actions/setup-python@v5
-        with:
-          python-version: '2.7'
 
       - name: Configure Python 2
         run: |
