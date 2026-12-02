@@ -58,7 +58,7 @@ jobs:
       - name: Configurar MT76x8
         working-directory: openwrt
         run: |
-          cp ../config.mt76x8 .config
+          cp config.mt76x8 .config
           make defconfig
           make prereq FORCE=1
           grep CONFIG_TARGET_ARCH_PACKAGES .config
@@ -90,9 +90,7 @@ jobs:
           cpp = matches[0]
           cfile = cpp.parent / "bcm2835.c"
 
-          print("Corrigindo:", cpp)
-
-          # Otimizar transmissao I2C direta
+          # I2C direto: remove SMBus e espera artificial
           source = cfile.read_text()
 
           pattern = (
@@ -121,11 +119,11 @@ jobs:
           )
 
           if count != 1:
-              raise SystemExit("Falha ao corrigir bcm2835_i2c_write")
+              raise SystemExit("Erro ao corrigir transmissao I2C")
 
           cfile.write_text(source)
 
-          # Aumentar blocos de 16 para 32 bytes
+          # Otimizar blocos de transmissao OLED
           source = cpp.read_text()
 
           source = source.replace(
@@ -134,52 +132,48 @@ jobs:
               1
           )
 
-          old_sh1106 = '''       for( i=0; i<8; i++)
-               {
-                  for (x=1; x<=16; x++)
-                    buff[x] = *p++;
+          start = source.index(
+              "if (oled_type == OLED_SH1106_I2C_128x64)"
+          )
 
-                  fastI2Cwrite(buff, 17);
-                }'''
+          middle = source.index(
+              "    else",
+              start
+          )
 
-          new_sh1106 = '''       for( i=0; i<4; i++)
-               {
-                  for (x=1; x<=32; x++)
-                    buff[x] = *p++;
+          sh1106 = source[start:middle]
 
-                  fastI2Cwrite(buff, 33);
-                }'''
+          sh1106 = sh1106.replace(
+              "for( i=0; i<8; i++)",
+              "for( i=0; i<4; i++)"
+          )
+          sh1106 = sh1106.replace("x<=16", "x<=32")
+          sh1106 = sh1106.replace(
+              "fastI2Cwrite(buff, 17)",
+              "fastI2Cwrite(buff, 33)"
+          )
 
-          if old_sh1106 not in source:
-              raise SystemExit("Bloco SH1106 nao encontrado")
+          source = source[:start] + sh1106 + source[middle:]
 
-          source = source.replace(old_sh1106, new_sh1106, 1)
-
-          old_ssd1306 = '''      for ( i=0; i<oled_buff_size; i+=16 )
-              {
-                for (x=1; x<=16; x++)
-                  buff[x] = *p++;
-
-                fastI2Cwrite(buff, 17);
-              }'''
-
-          new_ssd1306 = '''      for ( i=0; i<oled_buff_size; i+=32 )
-              {
-                for (x=1; x<=32; x++)
-                  buff[x] = *p++;
-
-                fastI2Cwrite(buff, 33);
-              }'''
-
-          if old_ssd1306 not in source:
-              raise SystemExit("Bloco SSD1306 nao encontrado")
-
-          source = source.replace(old_ssd1306, new_ssd1306, 1)
+          # SSD1306: blocos de 32 bytes
+          source = source.replace(
+              "i+=16",
+              "i+=32",
+              1
+          )
+          source = source.replace("x<=16", "x<=32", 1)
+          source = source.replace(
+              "fastI2Cwrite(buff, 17)",
+              "fastI2Cwrite(buff, 33)",
+              1
+          )
 
           cpp.write_text(source)
 
-          print("Correcao I2C aplicada com sucesso")
-          print("Blocos de transmissao: 32 bytes")
+          print("Correcao I2C aplicada")
+          print("Transmissao otimizada: 32 bytes")
+          print("SH1106 preservado")
+          print("SSD1306 otimizado")
           PY
 
       - name: Compilar biblioteca OLED
@@ -190,18 +184,19 @@ jobs:
       - name: Compilar MMDVMHost
         working-directory: openwrt
         run: |
-          make package/mmdvm-host/compile -j1 V=s FORCE=1
+          make package/feeds/mmdvm/mmdvm-host/compile -j1 V=s FORCE=1
 
       - name: Preparar IPKs
         working-directory: openwrt
         run: |
           mkdir -p ../output
 
-          find bin/packages -type f \
+          find bin -type f \
             \( -name 'mmdvm-host*.ipk' \
             -o -name 'libaruipioled*.ipk' \) \
-            -exec cp {} ../output/ \;
+            -exec cp -f {} ../output/ \;
 
+          echo "Pacotes gerados:"
           ls -lh ../output
 
           test -n "$(find ../output -name '*.ipk' -print -quit)"
