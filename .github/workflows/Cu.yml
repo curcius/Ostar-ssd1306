@@ -1,5 +1,5 @@
 
-name: Build OSTAR OLED - SSD1306 Clock Test
+name: Build OSTAR OLED - SSD1306 FRAMERATE TEST
 
 on:
   workflow_dispatch:
@@ -13,31 +13,46 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Instalar dependencias
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential clang flex bison g++ gawk \
             gcc-multilib g++-multilib gettext git \
-            libncurses5-dev libssl-dev python3 \
-            python3-distutils rsync unzip zlib1g-dev \
-            file wget curl time perl
+            libncurses5-dev libncursesw5-dev libssl-dev \
+            zlib1g-dev file wget curl rsync unzip \
+            python3 python3-distutils python3-setuptools \
+            subversion swig time xsltproc \
+            libelf-dev ecj fastjar java-propose-classpath \
+            libxml-parser-perl libusb-1.0-0-dev \
+            libtool autopoint
 
-      - name: Instalar Python 2.7
-        uses: actions/setup-python@v5
-        with:
-          python-version: '2.7'
-
-      - name: Baixar OSTAR 19.07
+      - name: Install Python 2.7.18 from source
         run: |
-          git clone --depth 1 \
-            --branch ostar-19.07 \
-            https://github.com/lazywalker/ostar.git openwrt
+          cd /tmp
+          wget https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+          tar xzf Python-2.7.18.tgz
+          cd Python-2.7.18
+          ./configure --prefix=/opt/python2.7 --enable-unicode=ucs4
+          make -j2
+          sudo make install
+          sudo ln -sf /opt/python2.7/bin/python2.7 /usr/local/bin/python
+          python --version
+          python3 --version
 
-      - name: Configurar feeds
+      - name: Clone OSTAR 19.07
+        run: |
+          git clone https://github.com/lazywalker/ostar.git \
+            --branch ostar-19.07 --depth 1 openwrt
+          cd openwrt
+
+      - name: Configure feeds
         working-directory: openwrt
         run: |
-          cat > feeds.conf.default << 'EOF'
+          cat > feeds.conf << 'EOF'
           src-git packages https://git.openwrt.org/feed/packages.git;openwrt-19.07
           src-git luci https://github.com/lazywalker/luci.git;ostar-19.07
           src-git mmdvm https://github.com/lazywalker/mmdvm-openwrt.git;OLED
@@ -47,80 +62,89 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Configurar compilacao
+      - name: Configure MT76x8
         working-directory: openwrt
         run: |
+          test -f config.mt76x8
           cp config.mt76x8 .config
           make defconfig
           make prereq FORCE=1
-
           grep CONFIG_TARGET_ARCH_PACKAGES .config
 
-      - name: Preparar biblioteca OLED
+      - name: Build toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j$(nproc) V=s
+
+      - name: Prepare OLED library
         working-directory: openwrt
         run: |
           make package/feeds/devtools/libaruipioled/prepare V=s
 
-      - name: Corrigir clock do SSD1306
+      - name: Patch SSD1306 display clock
         working-directory: openwrt
         run: |
-          python3 - <<'PY'
+          python3 << 'PY'
           from pathlib import Path
 
-          matches = list(Path("build_dir").rglob("ArduiPi_OLED.cpp"))
+          files = list(Path("build_dir").glob(
+              "**/libaruipioled-0.1.3/ArduiPi_OLED.cpp"
+          ))
 
-          if len(matches) != 1:
-              raise SystemExit(
-                  "ERRO: esperado encontrar exatamente um ArduiPi_OLED.cpp; "
-                  "encontrados: {}".format(len(matches))
-              )
+          if not files:
+              raise SystemExit("ERRO: ArduiPi_OLED.cpp não encontrado")
 
-          source_file = matches[0]
+          source_file = files[0]
           source = source_file.read_text()
 
-          original = "sendCommand(SSD1306_Set_Display_Clock_Div, 0x80);"
-          corrected = "sendCommand(SSD1306_Set_Display_Clock_Div, 0xF0);"
+          old = "sendCommand(SSD1306_Set_Display_Clock_Div, 0x80);"
+          new = "sendCommand(SSD1306_Set_Display_Clock_Div, 0xF0);"
 
-          if source.count(original) != 1:
+          if source.count(old) != 1:
               raise SystemExit(
-                  "ERRO: linha original SSD1306 nao encontrada "
-                  "uma unica vez. Nenhuma alteracao foi feita."
+                  "ERRO: não foi encontrada exatamente uma linha SSD1306. "
+                  "Arquivo não alterado."
               )
 
-          source = source.replace(original, corrected, 1)
+          source = source.replace(old, new, 1)
 
-          if source.count(corrected) != 1:
-              raise SystemExit("ERRO: validacao da alteracao falhou.")
+          if source.count(new) != 1:
+              raise SystemExit("ERRO: validação do patch falhou")
 
           source_file.write_text(source)
 
-          print("Arquivo corrigido:", source_file)
-          print("SSD1306: clock 0x80 -> 0xF0")
-          print("Transmissao I2C original preservada.")
+          print("Patch SSD1306 aplicado:")
+          print(source_file)
+          print(new)
           PY
 
-      - name: Compilar biblioteca OLED
+      - name: Compile OLED library
         working-directory: openwrt
         run: |
-          make package/feeds/devtools/libaruipioled/compile V=s
+          make package/feeds/devtools/libaruipioled/compile \
+            -j1 V=s
 
-      - name: Localizar IPK gerado
+      - name: Compile MMDVMHost
         working-directory: openwrt
         run: |
-          mkdir -p ../resultado
+          make package/feeds/mmdvm/mmdvm-host/compile \
+            -j$(nproc) V=s
 
-          find bin packages -type f \
-            -name '*libaruipioled*.ipk' \
-            -exec cp -v {} ../resultado/ \;
+      - name: Collect IPK packages
+        run: |
+          mkdir -p output
+          find openwrt/bin -type f -name "*.ipk" \
+            \( -name "*libaruipioled*" -o -name "*mmdvm-host*" \) \
+            -exec cp -v {} output/ \;
 
-          echo "Arquivos gerados:"
-          ls -lh ../resultado
+          echo "Pacotes encontrados:"
+          ls -lh output/
 
-          test -n "$(find ../resultado -name '*.ipk' -print -quit)"
+          test -n "$(find output -name '*.ipk' -print -quit)"
 
-      - name: Disponibilizar IPK
+      - name: Upload IPK packages
         uses: actions/upload-artifact@v4
         with:
-          name: OSTAR-SSD1306-CLOCK-TEST
-          path: resultado/*.ipk
+          name: OSTAR-SSD1306-IPK
+          path: output/*.ipk
           if-no-files-found: error
