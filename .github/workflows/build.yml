@@ -1,0 +1,43 @@
+
+name: Build OSTAR SSD1306
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar ambiente
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            git \
+            cmake \
+            gcc-multilib \
+            g++-multilib \
+            make
+
+      - name: Instalar compilador MIPS
+        run: |
+          sudo apt-get install -y \
+            gcc-mipsel-linux-gnu \
+            g++-mipsel-linux-gnu
+
+      - name: Identificar arquivos
+        run: |
+          echo "Arquivos do projeto:"
+          find . -maxdepth 3 -type f
+
+      - name: Verificar compiladores
+        run: |
+          mipsel-linux-gnu-gcc --version
+          mipsel-linux-gnu-g++ --version
