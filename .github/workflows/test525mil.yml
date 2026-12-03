@@ -1,4 +1,4 @@
-name: Build OSTAR OpenWrt 19.07.10 - OLED Fix
+name: Build OSTAR OpenWrt 19.07.10 - OLED
 
 on:
   workflow_dispatch:
