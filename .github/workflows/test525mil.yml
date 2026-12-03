@@ -1,0 +1,188 @@
+name: Build OSTAR OpenWrt 19.07.10 - OLED Fix
+
+on:
+  workflow_dispatch:
+    inputs:
+      sh1106_col_offset:
+        description: "Offset de coluna SH1106 (0x00 ou 0x02)"
+        required: true
+        default: "0x00"
+      i2c_chunk_size:
+        description: "Tamanho do bloco I2C (16 recomendado para MT76x8)"
+        required: true
+        default: "16"
+  push:
+    branches:
+      - main
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenWrt 19.07 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git \
+            libncurses5-dev libncursesw5-dev libssl-dev \
+            zlib1g-dev file wget curl rsync unzip \
+            python3 python3-distutils python3-setuptools \
+            subversion swig time xsltproc libelf-dev \
+            ecj fastjar java-propose-classpath \
+            libxml-parser-perl libusb-1.0-0-dev \
+            libtool autopoint
+
+      - name: Install Python 2.7.18 (required by OpenWrt 19.07)
+        run: |
+          cd /tmp
+          wget -q https://www.python.org/ftp/python/2.7.18/Python-2.7.18.tgz
+          tar xzf Python-2.7.18.tgz
+          cd Python-2.7.18
+          ./configure --prefix=/opt/python2.7 --enable-unicode=ucs4
+          make -j$(nproc)
+          sudo make install
+          sudo ln -sf /opt/python2.7/bin/python2.7 /usr/local/bin/python
+          python --version
+
+      - name: Clone OSTAR OpenWrt 19.07 source
+        run: |
+          git clone https://github.com/lazywalker/ostar.git \
+            --branch ostar-19.07 --depth 1 openwrt
+          cd openwrt
+          git fetch --tags || true
+          if git rev-parse "v19.07.10" >/dev/null 2>&1; then
+            echo "Sincronizando base com tag v19.07.10..."
+            git checkout -B ostar-19.07.10
+          fi
+
+      - name: Configure and update feeds (19.07.10)
+        working-directory: openwrt
+        run: |
+          cat > feeds.conf << 'EOF'
+          src-git packages https://git.openwrt.org/feed/packages.git;openwrt-19.07
+          src-git luci https://github.com/lazywalker/luci.git;ostar-19.07
+          src-git mmdvm https://github.com/lazywalker/mmdvm-openwrt.git;OLED
+          src-git devtools https://github.com/lazywalker/devtools-feeds.git
+          EOF
+
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target MT76x8 (Widora / OSTAR)
+        working-directory: openwrt
+        run: |
+          test -f config.mt76x8
+          cp config.mt76x8 .config
+          make defconfig
+          make prereq FORCE=1
+          grep -E "CONFIG_TARGET_ARCH_PACKAGES|CONFIG_VERSION_NUMBER" .config || true
+
+      - name: Build toolchain
+        working-directory: openwrt
+        run: |
+          make toolchain/install -j$(nproc) V=s
+
+      - name: Prepare and patch libaruipioled (SSD1306 & SH1106)
+        working-directory: openwrt
+        env:
+          SH1106_OFFSET: ${{ github.event.inputs.sh1106_col_offset || '0x00' }}
+          CHUNK_SIZE: ${{ github.event.inputs.i2c_chunk_size || '16' }}
+        run: |
+          make package/feeds/devtools/libaruipioled/prepare V=s
+
+          python3 << 'PY'
+          from pathlib import Path
+          import os
+          import re
+
+          sh1106_offset = os.environ.get("SH1106_OFFSET", "0x00").strip()
+          chunk_size = int(os.environ.get("CHUNK_SIZE", "16"))
+
+          files = [
+              f for f in Path("build_dir").glob("**/ArduiPi_OLED.cpp")
+              if "libaruipioled" in str(f)
+          ]
+
+          if not files:
+              raise SystemExit("ERRO: ArduiPi_OLED.cpp não encontrado em build_dir")
+
+          cpp = files[0]
+          src = cpp.read_text(encoding="utf-8", errors="replace")
+          print("Patching:", cpp)
+
+          # 1. Garantir tamanho seguro do buffer I2C (16 bytes dados + 1 byte controle = 17)
+          # No MT76x8 (OpenWrt 19.07), chunks de 16 bytes evitam overflow de FIFO I2C
+          if chunk_size == 16:
+              src = re.sub(r'\bchar\s+buff\s*\[\s*33\s*\]\s*;', 'char buff[17];', src)
+              src = re.sub(
+                  r'for\s*\(\s*i\s*=\s*0\s*;\s*i\s*<\s*oled_buff_size\s*;\s*i\s*\+=\s*32\s*\)\s*\{\s*'
+                  r'for\s*\(\s*x\s*=\s*1\s*;\s*x\s*<=\s*32\s*;\s*x\+\+\s*\)\s*buff\s*\[\s*x\s*\]\s*=\s*\*p\+\+\s*;\s*'
+                  r'fastI2Cwrite\s*\(\s*buff\s*,\s*33\s*\)\s*;\s*\}',
+                  "for ( i=0; i<oled_buff_size; i+=16 )\n"
+                  "                  {\n"
+                  "                    for (x=1; x<=16; x++)\n"
+                  "                      buff[x] = *p++;\n\n"
+                  "                    fastI2Cwrite(buff, 17);\n"
+                  "                  }",
+                  src,
+                  flags=re.S
+              )
+              print("Buffer I2C ajustado para 16 bytes (buff[17])")
+
+          # 2. Garantir geometria correta de 128x64 para SSD1306 (evita tela comprimida/piscando)
+          # Assegura Multiplex Ratio 0x3F (64 linhas) e COM Pins 0x12 quando altura for 64
+          src = re.sub(
+              r'(SSD1306_SETMULTIPLEX\s*\)\s*;\s*oled_command\s*\()\s*0x1F\s*(\))',
+              r'\g<1>0x3F\g<2>',
+              src
+          )
+
+          # 3. Ajustar offset horizontal do SH1106 (corrige linha vertical à direita no 1.3")
+          if sh1106_offset in ("0x00", "0x02"):
+              alt = "0x02" if sh1106_offset == "0x00" else "0x00"
+              src_new, n = re.subn(
+                  rf'(oled_command\s*\(\s*){alt}(\s*\)\s*;\s*//\s*set\s*lower\s*column)',
+                  rf'\g<1>{sh1106_offset}\g<2>',
+                  src,
+                  flags=re.I
+              )
+              if n > 0:
+                  src = src_new
+                  print(f"Offset SH1106 atualizado para {sh1106_offset}")
+
+          cpp.write_text(src, encoding="utf-8")
+          print("Patch concluído com sucesso.")
+          PY
+
+      - name: Compile and stage libaruipioled
+        working-directory: openwrt
+        run: |
+          make package/feeds/devtools/libaruipioled/compile -j1 V=s
+          make package/feeds/devtools/libaruipioled/install V=s
+
+      - name: Compile mmdvm-host
+        working-directory: openwrt
+        run: |
+          make package/feeds/mmdvm/mmdvm-host/compile -j$(nproc) V=s
+
+      - name: Collect IPK packages
+        run: |
+          mkdir -p output
+          find openwrt/bin -type f -name "*.ipk" \
+            \( -name "*libaruipioled*" -o -name "*mmdvm-host*" \) \
+            -exec cp -v {} output/ \;
+          ls -lh output/
+          test -n "$(find output -name '*.ipk' -print -quit)"
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OSTAR-19.07.10-OLED-IPK
+          path: output/*.ipk
+          if-no-files-found: error
